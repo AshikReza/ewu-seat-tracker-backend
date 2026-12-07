@@ -5,31 +5,29 @@ import (
 	"net/http"
 	"time"
 
+	"ewu-portal/backend/accounts"
 	"ewu-portal/backend/api"
 	"ewu-portal/backend/config"
-	"ewu-portal/backend/monitor"
-	"ewu-portal/backend/scraper"
-	"ewu-portal/backend/store"
 )
 
 func main() {
 	config.Load()
 	log.Println("EWU Course Seat Tracker Backend Starting...")
-	log.Printf("Polling every %d minutes", config.App.PollIntervalMinutes)
+	log.Printf("Default poll interval: %d minutes", config.App.PollIntervalMinutes)
 
-	store.Init(
-		config.App.NotificationEmail,
-		config.App.PollIntervalMinutes,
-		140, // Default: Summer-2026 (latest active semester)
-	)
+	cloud := accounts.NewPersistenceFromEnv("data")
+	mgr := accounts.NewManager(cloud, "")
 
-	client := scraper.NewClient()
-	client.SetCredentialsProvider(store.Global.GetPortalCredentials)
+	// If legacy .env credentials exist, initialize and start the default monitor automatically
+	if config.App.EWUUsername != "" && config.App.EWUPassword != "" {
+		def := mgr.DefaultAccount()
+		if !def.Store.HasPortalCredentials() {
+			def.Store.SetPortalCredentials(config.App.EWUUsername, config.App.EWUPassword)
+		}
+		def.Monitor.Start()
+	}
 
-	monitor.Init(client)
-	monitor.Global.Start()
-
-	router := api.SetupRouter(client)
+	router := api.SetupRouterWithManager(mgr)
 	addr := ":" + config.App.Port
 	srv := &http.Server{
 		Addr:              addr,

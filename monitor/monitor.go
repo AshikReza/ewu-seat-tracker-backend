@@ -13,9 +13,10 @@ import (
 	"ewu-portal/backend/store"
 )
 
-// Monitor is the background polling engine.
+// Monitor is the background polling engine bound to a specific Store and Scraper client.
 type Monitor struct {
 	client    *scraper.Client
+	store     *store.Store
 	mu        sync.Mutex
 	stopCh    chan struct{}
 	triggerCh chan struct{}
@@ -28,8 +29,16 @@ type Monitor struct {
 var Global *Monitor
 
 func New(client *scraper.Client) *Monitor {
+	return NewWithStore(client, store.Global)
+}
+
+func NewWithStore(client *scraper.Client, st *store.Store) *Monitor {
+	if st == nil {
+		st = store.Global
+	}
 	return &Monitor{
 		client:        client,
+		store:         st,
 		triggerCh:     make(chan struct{}, 1),
 		previousState: make(map[string]int),
 	}
@@ -51,14 +60,14 @@ func (m *Monitor) Start() {
 	m.stopCh = make(chan struct{})
 	m.triggerCh = make(chan struct{}, 1)
 	m.running = true
-	store.Global.SetMonitorRunning(true)
-	store.Global.SetLoginStatus("Connecting...")
+	m.store.SetMonitorRunning(true)
+	m.store.SetLoginStatus("Connecting...")
 
 	go m.pollLoop(m.stopCh, m.triggerCh)
-	log.Println("[monitor] Started polling every", store.Global.GetSettings().PollIntervalMinutes, "minutes")
+	log.Println("[monitor] Started polling every", m.store.GetSettings().PollIntervalMinutes, "minutes")
 }
 
-// Stop halts the polling loop.
+// Stop halts the polling loop without erasing any saved courses or settings.
 func (m *Monitor) Stop() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -69,7 +78,7 @@ func (m *Monitor) Stop() {
 
 	close(m.stopCh)
 	m.running = false
-	store.Global.SetMonitorRunning(false)
+	m.store.SetMonitorRunning(false)
 	log.Println("[monitor] Stopped")
 }
 
@@ -85,7 +94,7 @@ func (m *Monitor) TriggerPoll() bool {
 	}
 	select {
 	case ch <- struct{}{}:
-	default: // Poll trigger already queued
+	default:
 	}
 	return true
 }
@@ -100,13 +109,13 @@ func (m *Monitor) pollLoop(stopCh <-chan struct{}, triggerCh <-chan struct{}) {
 	m.poll()
 
 	for {
-		mins := store.Global.GetSettings().PollIntervalMinutes
+		mins := m.store.GetSettings().PollIntervalMinutes
 		if mins <= 0 {
 			mins = 4
 		}
 		interval := time.Duration(mins) * time.Minute
 		nextPoll := time.Now().Add(interval)
-		store.Global.UpdatePollTimes(time.Now(), nextPoll)
+		m.store.UpdatePollTimes(time.Now(), nextPoll)
 
 		timer := time.NewTimer(interval)
 		select {
@@ -124,21 +133,20 @@ func (m *Monitor) pollLoop(stopCh <-chan struct{}, triggerCh <-chan struct{}) {
 
 func (m *Monitor) poll() {
 	log.Println("[monitor] Polling EWU portal...")
-	now := time.Now()
-	settings := store.Global.GetSettings()
+	settings := m.store.GetSettings()
 
 	if err := m.client.EnsureLoggedIn(); err != nil {
 		if errors.Is(err, scraper.ErrMissingCredentials) {
-			store.Global.SetLoginStatus("Credentials required")
+			m.store.SetLoginStatus("Credentials required")
 			return
 		}
 		log.Printf("[monitor] Login check failed: %v", err)
-		store.Global.SetLoginStatus("Login Error: " + err.Error())
+		m.store.SetLoginStatus("Login Error: " + err.Error())
 		return
 	}
-	store.Global.SetLoginStatus("Connected ✓")
+	m.store.SetLoginStatus("Connected ✓")
 
-	watchlist := store.Global.GetWatchlist()
+	watchlist := m.store.GetWatchlist()
 	if len(watchlist) == 0 {
 		log.Println("[monitor] Watchlist is empty — session verified, waiting for courses to watch")
 		m.mu.Lock()
@@ -156,15 +164,14 @@ func (m *Monitor) poll() {
 	depts, err := m.client.GetDepartments()
 	if err != nil {
 		log.Printf("[monitor] Failed to get departments: %v", err)
-		store.Global.SetLoginStatus("Error: " + err.Error())
+		m.store.SetLoginStatus("Error: " + err.Error())
 		return
 	}
 
-	// Fetch ALL departments for the semester ONCE per poll instead of N times per watched course.
 	allCourses, err := m.client.GetAllCoursesForSemesterFresh(semesterID, depts)
 	if err != nil {
 		log.Printf("[monitor] Failed to fetch semester courses: %v", err)
-		store.Global.SetLoginStatus("Error: " + err.Error())
+		m.store.SetLoginStatus("Error: " + err.Error())
 		return
 	}
 
@@ -187,7 +194,7 @@ func (m *Monitor) poll() {
 			continue
 		}
 
-		store.Global.UpdateWatchlistSeats(watched.ID, course.SeatCapacity, course.SeatTaken)
+		m.store.UpdateWatchlistSeats(watched.ID, course.SeatCapacity, course.SeatTaken)
 
 		m.mu.Lock()
 		prevTaken, hasPrev := m.previousState[key]
@@ -209,7 +216,6 @@ func (m *Monitor) poll() {
 		}
 	}
 
-	// Prune removed watchlist entries from previousState
 	m.mu.Lock()
 	for k := range m.previousState {
 		if _, ok := activeKeys[k]; !ok {
@@ -217,7 +223,6 @@ func (m *Monitor) poll() {
 		}
 	}
 	m.mu.Unlock()
-	_ = now
 }
 
 func (m *Monitor) sendAlert(course *scraper.Course, toEmail string) {
@@ -237,7 +242,7 @@ func (m *Monitor) sendAlert(course *scraper.Course, toEmail string) {
 		Faculty:     course.ShortName,
 		Timing:      course.TimeSlotName,
 		Room:        course.RoomCode,
-		SentAt:      time.Now(),
+		SentAt:      time.Now().UTC(),
 	}
-	store.Global.AddNotification(n)
+	m.store.AddNotification(n)
 }

@@ -1,9 +1,11 @@
 package api
 
 import (
+	"net/http"
 	"strings"
 	"time"
 
+	"ewu-portal/backend/accounts"
 	"ewu-portal/backend/monitor"
 	"ewu-portal/backend/scraper"
 	"ewu-portal/backend/store"
@@ -33,11 +35,17 @@ type EnrichedCourse struct {
 	IsWatched              bool   `json:"isWatched"`
 }
 
-// SetupRouter creates and configures the Gin router.
+// SetupRouter creates a single-account router (kept for backward compatibility with unit tests).
 func SetupRouter(client *scraper.Client) *gin.Engine {
+	mgr := accounts.NewSingleAccountManager(client, store.Global, monitor.Global)
+	return SetupRouterWithManager(mgr)
+}
+
+// SetupRouterWithManager creates and configures the multi-account Gin router.
+func SetupRouterWithManager(mgr *accounts.Manager) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{
-		SkipPaths: []string{"/api/health"},
+		SkipPaths: []string{"/api/health", "/api/sync"},
 	}))
 	r.Use(gin.Recovery())
 
@@ -64,14 +72,22 @@ func SetupRouter(client *scraper.Client) *gin.Engine {
 		MaxAge:           12 * time.Hour,
 	}))
 
-	h := &Handlers{client: client}
+	h := &Handlers{manager: mgr}
 
 	r.GET("/", func(c *gin.Context) {
-		isRunning := monitor.Global != nil && monitor.Global.IsRunning()
-		c.JSON(200, gin.H{"service": "ewu-seat-tracker", "status": "ok", "monitoring": isRunning})
+		ctx := mgr.DefaultAccount()
+		isRunning := ctx.Monitor != nil && ctx.Monitor.IsRunning()
+		c.JSON(200, gin.H{
+			"service":           "ewu-seat-tracker",
+			"status":            "ok",
+			"monitoring":        isRunning,
+			"storageMode":       mgr.StorageMode(),
+			"persistentStorage": mgr.IsPersistentCloud(),
+		})
 	})
 
 	api := r.Group("/api")
+	api.Use(h.resolveAccountMiddleware())
 	{
 		// Portal data
 		api.GET("/departments", h.GetDepartments)
@@ -95,25 +111,75 @@ func SetupRouter(client *scraper.Client) *gin.Engine {
 		api.GET("/notifications", h.GetNotifications)
 		api.DELETE("/notifications/:id", h.RemoveNotification)
 
-		// Settings & Portal Credentials
+		// Settings, Credentials & Multi-device Sync
 		api.GET("/settings", h.GetSettings)
 		api.PUT("/settings", h.UpdateSettings)
 		api.PUT("/credentials", h.UpdateCredentials)
 		api.DELETE("/credentials", h.ClearCredentials)
+		api.GET("/sync", h.GetSyncState)
+		api.POST("/sync/restore", h.RestoreSyncState)
 
 		// Health
 		api.GET("/health", func(c *gin.Context) {
-			isRunning := monitor.Global != nil && monitor.Global.IsRunning()
-			c.JSON(200, gin.H{"status": "ok", "monitoring": isRunning})
+			ctx := mgr.DefaultAccount()
+			isRunning := ctx.Monitor != nil && ctx.Monitor.IsRunning()
+			c.JSON(200, gin.H{
+				"status":            "ok",
+				"monitoring":        isRunning,
+				"storageMode":       mgr.StorageMode(),
+				"persistentStorage": mgr.IsPersistentCloud(),
+			})
 		})
 	}
 
 	return r
 }
 
-// Handlers holds the scraper client reference.
+// Handlers holds the multi-account manager.
 type Handlers struct {
-	client *scraper.Client
+	manager *accounts.Manager
+}
+
+const accountCtxKey = "account_ctx"
+
+func (h *Handlers) resolveAccountMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		path := c.FullPath()
+		// Public endpoints that authenticate or don't require an existing session token
+		if path == "/api/credentials" && c.Request.Method == http.MethodPut ||
+			path == "/api/sync/restore" ||
+			path == "/api/health" {
+			c.Next()
+			return
+		}
+
+		authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
+		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
+			token := strings.TrimSpace(authHeader[7:])
+			if token != "" {
+				ctx, err := h.manager.VerifyToken(token)
+				if err != nil {
+					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+					return
+				}
+				c.Set(accountCtxKey, ctx)
+				c.Next()
+				return
+			}
+		}
+
+		c.Set(accountCtxKey, h.manager.DefaultAccount())
+		c.Next()
+	}
+}
+
+func (h *Handlers) account(c *gin.Context) *accounts.AccountContext {
+	if val, ok := c.Get(accountCtxKey); ok {
+		if ctx, ok := val.(*accounts.AccountContext); ok && ctx != nil {
+			return ctx
+		}
+	}
+	return h.manager.DefaultAccount()
 }
 
 // SeatStatus converts seat numbers into a color label.

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"ewu-portal/backend/accounts"
 	"ewu-portal/backend/scraper"
 	"ewu-portal/backend/store"
 
@@ -110,9 +111,10 @@ func TestPortalCredentialsLifecycleNeverExposesPassword(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := scraper.NewClientWithBaseURL(srv.URL)
-	client.SetCredentialsProvider(store.Global.GetPortalCredentials)
-	router := SetupRouter(client)
+	mgr := accounts.NewManager(accounts.NewLocalPersistence(t.TempDir()), srv.URL)
+	defer mgr.Close()
+	defer mgr.GetOrLoad("2025-3-60-062").Monitor.Stop()
+	router := SetupRouterWithManager(mgr)
 
 	// 1. Initially missing credentials
 	wInit := httptest.NewRecorder()
@@ -132,8 +134,14 @@ func TestPortalCredentialsLifecycleNeverExposesPassword(t *testing.T) {
 	}
 
 	// 3. GET /api/settings reports hasPortalCredentials=true and ewuUsername, NEVER password
+	var putResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(wPut.Body.Bytes(), &putResp)
+	afterReq := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+	afterReq.Header.Set("Authorization", "Bearer "+putResp.Token)
 	wAfter := httptest.NewRecorder()
-	router.ServeHTTP(wAfter, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	router.ServeHTTP(wAfter, afterReq)
 	if strings.Contains(wAfter.Body.String(), "secret-pass") {
 		t.Fatalf("GET /api/settings leaked password!")
 	}
@@ -146,13 +154,97 @@ func TestPortalCredentialsLifecycleNeverExposesPassword(t *testing.T) {
 	}
 
 	// 4. DELETE /api/credentials clears credentials
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/credentials", nil)
+	delReq.Header.Set("Authorization", "Bearer "+putResp.Token)
 	wDel := httptest.NewRecorder()
-	router.ServeHTTP(wDel, httptest.NewRequest(http.MethodDelete, "/api/credentials", nil))
+	router.ServeHTTP(wDel, delReq)
 	if wDel.Code != http.StatusOK {
 		t.Fatalf("DELETE /api/credentials status=%d, want 200", wDel.Code)
 	}
-	if store.Global.HasPortalCredentials() {
+	if mgr.GetOrLoad("2025-3-60-062").Store.HasPortalCredentials() {
 		t.Fatalf("expected credentials to be cleared")
+	}
+}
+
+func TestSyncEndpointAndEmptyBootRestore(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	prevWriter := gin.DefaultWriter
+	gin.DefaultWriter = io.Discard
+	defer func() { gin.DefaultWriter = prevWriter }()
+
+	portalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<input name="FirstNo" value="2" /><input name="SecondNo" value="3" />`))
+				return
+			}
+			http.Redirect(w, r, "/Home/Dashboard", http.StatusFound)
+		case "/Home/Dashboard":
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer portalSrv.Close()
+
+	mgr := accounts.NewManager(accounts.NewLocalPersistence(t.TempDir()), portalSrv.URL)
+	defer mgr.Close()
+	router := SetupRouterWithManager(mgr)
+
+	// 1. Phone restores state after server woke up blank
+	restoreBody := bytes.NewBufferString(`{
+		"ewuUsername": "2025-3-60-062",
+		"ewuPassword": "secret",
+		"watchlist": [{"courseCode": "CSE110", "sectionName": "9"}],
+		"settings": {"notificationEmail": "student@example.com", "pollIntervalMinutes": 4, "selectedSemesterId": 140}
+	}`)
+	restoreReq := httptest.NewRequest(http.MethodPost, "/api/sync/restore", restoreBody)
+	restoreReq.Header.Set("Content-Type", "application/json")
+	wRestore := httptest.NewRecorder()
+	router.ServeHTTP(wRestore, restoreReq)
+	if wRestore.Code != http.StatusOK {
+		t.Fatalf("restore status=%d body=%s", wRestore.Code, wRestore.Body.String())
+	}
+
+	var restoreResp struct {
+		Restored  bool                  `json:"restored"`
+		Token     string                `json:"token"`
+		Revision  int64                 `json:"revision"`
+		Watchlist []store.WatchedCourse `json:"watchlist"`
+	}
+	if err := json.Unmarshal(wRestore.Body.Bytes(), &restoreResp); err != nil {
+		t.Fatalf("decode restore: %v", err)
+	}
+	if !restoreResp.Restored || restoreResp.Token == "" || len(restoreResp.Watchlist) != 1 {
+		t.Fatalf("unexpected restore response: %+v", restoreResp)
+	}
+	defer mgr.GetOrLoad("2025-3-60-062").Monitor.Stop()
+
+	// 2. Same-revision poll returns changed=false
+	syncReqSame := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/sync?rev=%d", restoreResp.Revision), nil)
+	syncReqSame.Header.Set("Authorization", "Bearer "+restoreResp.Token)
+	wSyncSame := httptest.NewRecorder()
+	router.ServeHTTP(wSyncSame, syncReqSame)
+	var sameResp struct {
+		Changed bool `json:"changed"`
+	}
+	_ = json.Unmarshal(wSyncSame.Body.Bytes(), &sameResp)
+	if sameResp.Changed {
+		t.Fatalf("expected changed=false when rev matches")
+	}
+
+	// 3. Stale revision returns changed=true with full watchlist
+	syncReqOld := httptest.NewRequest(http.MethodGet, "/api/sync?rev=0", nil)
+	syncReqOld.Header.Set("Authorization", "Bearer "+restoreResp.Token)
+	wSyncOld := httptest.NewRecorder()
+	router.ServeHTTP(wSyncOld, syncReqOld)
+	var oldResp struct {
+		Changed   bool                  `json:"changed"`
+		Watchlist []store.WatchedCourse `json:"watchlist"`
+	}
+	_ = json.Unmarshal(wSyncOld.Body.Bytes(), &oldResp)
+	if !oldResp.Changed || len(oldResp.Watchlist) != 1 {
+		t.Fatalf("expected changed=true and 1 watched course, got %+v", oldResp)
 	}
 }
 

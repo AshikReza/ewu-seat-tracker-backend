@@ -48,14 +48,6 @@ type MonitorStatus struct {
 	PollCount   int       `json:"pollCount"`
 }
 
-// storeData is the full persisted state.
-type storeData struct {
-	Watchlist     []WatchedCourse   `json:"watchlist"`
-	Notifications []Notification    `json:"notifications"`
-	Settings      Settings          `json:"settings"`
-	Credentials   PortalCredentials `json:"credentials"`
-}
-
 // PortalCredentials holds user-provided EWU portal login credentials.
 type PortalCredentials struct {
 	Username string `json:"username"`
@@ -69,7 +61,18 @@ type Settings struct {
 	SelectedSemesterID  int    `json:"selectedSemesterId"`
 }
 
-// Store is the thread-safe in-memory store with optional file persistence.
+// Snapshot is the serializable persisted state for an account.
+type Snapshot struct {
+	Revision       int64             `json:"revision"`
+	MonitorRunning bool              `json:"monitorRunning"`
+	Watchlist      []WatchedCourse   `json:"watchlist"`
+	Notifications  []Notification    `json:"notifications"`
+	Settings       Settings          `json:"settings"`
+	Credentials    PortalCredentials `json:"credentials"`
+	UpdatedAt      time.Time         `json:"updatedAt"`
+}
+
+// Store is a thread-safe per-account state store with monotonic revision tracking and persistence hook.
 type Store struct {
 	mu            sync.RWMutex
 	watchlist     []WatchedCourse
@@ -78,10 +81,16 @@ type Store struct {
 	settings      Settings
 	credentials   PortalCredentials
 	status        MonitorStatus
+	revision      int64
+	userMutated   bool
 	persistPath   string
+	onSave        func(Snapshot)
 }
 
-var Global = &Store{persistPath: dataFile}
+var Global = &Store{
+	watchedIndex: make(map[string]int),
+	persistPath:  dataFile,
+}
 
 // NewMemoryStore creates an in-memory Store without disk persistence (for tests/benchmarks).
 func NewMemoryStore() *Store {
@@ -90,7 +99,27 @@ func NewMemoryStore() *Store {
 	}
 }
 
+// NewAccountStore creates a Store initialized with defaults and an optional persistence callback.
+func NewAccountStore(defaultEmail string, defaultPollInterval, defaultSemester int, persistPath string, onSave func(Snapshot)) *Store {
+	if defaultPollInterval <= 0 {
+		defaultPollInterval = 4
+	}
+	return &Store{
+		watchedIndex: make(map[string]int),
+		settings: Settings{
+			NotificationEmail:   defaultEmail,
+			PollIntervalMinutes: defaultPollInterval,
+			SelectedSemesterID:  defaultSemester,
+		},
+		persistPath: persistPath,
+		onSave:      onSave,
+	}
+}
+
 func Init(defaultEmail string, defaultPollInterval, defaultSemester int) {
+	if defaultPollInterval <= 0 {
+		defaultPollInterval = 4
+	}
 	Global.mu.Lock()
 	Global.persistPath = dataFile
 	Global.settings = Settings{
@@ -121,6 +150,71 @@ func (s *Store) rebuildWatchIndexLocked() {
 	}
 }
 
+func (s *Store) snapshotLocked() Snapshot {
+	wl := make([]WatchedCourse, len(s.watchlist))
+	copy(wl, s.watchlist)
+	notifs := make([]Notification, len(s.notifications))
+	copy(notifs, s.notifications)
+	return Snapshot{
+		Revision:       s.revision,
+		MonitorRunning: s.status.IsRunning,
+		Watchlist:      wl,
+		Notifications:  notifs,
+		Settings:       s.settings,
+		Credentials:    s.credentials,
+		UpdatedAt:      time.Now().UTC(),
+	}
+}
+
+// ExportSnapshot returns a consistent copy of the account's full state.
+func (s *Store) ExportSnapshot() Snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snapshotLocked()
+}
+
+// ApplySnapshot hydrates the store from a persisted Snapshot.
+func (s *Store) ApplySnapshot(snap Snapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.watchlist = make([]WatchedCourse, len(snap.Watchlist))
+	copy(s.watchlist, snap.Watchlist)
+
+	s.notifications = make([]Notification, len(snap.Notifications))
+	copy(s.notifications, snap.Notifications)
+
+	if snap.Settings.NotificationEmail != "" || snap.Settings.PollIntervalMinutes > 0 || snap.Settings.SelectedSemesterID > 0 {
+		if snap.Settings.NotificationEmail != "" {
+			s.settings.NotificationEmail = snap.Settings.NotificationEmail
+		}
+		if snap.Settings.PollIntervalMinutes > 0 {
+			s.settings.PollIntervalMinutes = snap.Settings.PollIntervalMinutes
+		}
+		if snap.Settings.SelectedSemesterID > 0 {
+			s.settings.SelectedSemesterID = snap.Settings.SelectedSemesterID
+		}
+	}
+
+	if strings.TrimSpace(snap.Credentials.Username) != "" && snap.Credentials.Password != "" {
+		s.credentials = PortalCredentials{
+			Username: strings.TrimSpace(snap.Credentials.Username),
+			Password: snap.Credentials.Password,
+		}
+	}
+
+	s.revision = snap.Revision
+	if s.revision == 0 && (len(s.watchlist) > 0 || len(s.notifications) > 0 || s.credentials.Username != "") {
+		s.revision = 1
+	}
+	if len(s.watchlist) > 0 || len(s.notifications) > 0 || s.revision > 1 {
+		s.userMutated = true
+	}
+	s.status.TotalAlerts = len(s.notifications)
+	s.status.IsRunning = snap.MonitorRunning
+	s.rebuildWatchIndexLocked()
+}
+
 func (s *Store) load() {
 	if s.persistPath == "" {
 		return
@@ -129,55 +223,67 @@ func (s *Store) load() {
 	if err != nil {
 		return // Fresh start
 	}
-	var sd storeData
-	if err := json.Unmarshal(data, &sd); err != nil {
+	var snap Snapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
 		log.Printf("[store] Failed to parse store file: %v", err)
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.watchlist = sd.Watchlist
-	s.notifications = sd.Notifications
-	if sd.Settings.NotificationEmail != "" {
-		s.settings = sd.Settings
-	}
-	if strings.TrimSpace(sd.Credentials.Username) != "" && sd.Credentials.Password != "" {
-		s.credentials = PortalCredentials{
-			Username: strings.TrimSpace(sd.Credentials.Username),
-			Password: sd.Credentials.Password,
-		}
-	}
-	s.rebuildWatchIndexLocked()
-	log.Printf("[store] Loaded %d watched courses, %d notifications", len(s.watchlist), len(s.notifications))
+	s.ApplySnapshot(snap)
+	log.Printf("[store] Loaded %d watched courses, %d notifications", len(snap.Watchlist), len(snap.Notifications))
 }
 
-func (s *Store) save() {
-	if s.persistPath == "" {
-		return
-	}
-	sd := storeData{
-		Watchlist:     s.watchlist,
-		Notifications: s.notifications,
-		Settings:      s.settings,
-		Credentials:   s.credentials,
-	}
-	data, err := json.MarshalIndent(sd, "", "  ")
-	if err != nil {
-		log.Printf("[store] Failed to serialize: %v", err)
-		return
-	}
-	tmpPath := s.persistPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
-		log.Printf("[store] Failed to write temp store: %v", err)
-		return
-	}
-	if err := os.Rename(tmpPath, s.persistPath); err != nil {
-		// Fallback on platforms where atomic rename over existing fails
-		if writeErr := os.WriteFile(s.persistPath, data, 0644); writeErr != nil {
-			log.Printf("[store] Failed to write store: %v", writeErr)
+func (s *Store) saveLocked() {
+	snap := s.snapshotLocked()
+	if s.persistPath != "" {
+		if dir := filepath.Dir(s.persistPath); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0755)
 		}
-		_ = os.Remove(tmpPath)
+		if data, err := json.MarshalIndent(snap, "", "  "); err == nil {
+			tmpPath := s.persistPath + ".tmp"
+			if writeErr := os.WriteFile(tmpPath, data, 0644); writeErr == nil {
+				if renameErr := os.Rename(tmpPath, s.persistPath); renameErr != nil {
+					_ = os.WriteFile(s.persistPath, data, 0644)
+					_ = os.Remove(tmpPath)
+				}
+			}
+		}
 	}
+	if s.onSave != nil {
+		cb := s.onSave
+		go cb(snap)
+	}
+}
+
+// saveSyncLocked writes synchronously via both local file and callback (used when caller wants immediate persistence).
+func (s *Store) saveSyncLocked() Snapshot {
+	snap := s.snapshotLocked()
+	if s.persistPath != "" {
+		if dir := filepath.Dir(s.persistPath); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0755)
+		}
+		if data, err := json.MarshalIndent(snap, "", "  "); err == nil {
+			tmpPath := s.persistPath + ".tmp"
+			if writeErr := os.WriteFile(tmpPath, data, 0644); writeErr == nil {
+				if renameErr := os.Rename(tmpPath, s.persistPath); renameErr != nil {
+					_ = os.WriteFile(s.persistPath, data, 0644)
+					_ = os.Remove(tmpPath)
+				}
+			}
+		}
+	}
+	return snap
+}
+
+func (s *Store) persistSync(snap Snapshot) {
+	if s.onSave != nil {
+		s.onSave(snap)
+	}
+}
+
+func (s *Store) Revision() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.revision
 }
 
 func ComputeSeatStatus(taken, cap int) string {
@@ -199,8 +305,6 @@ func ComputeSeatStatus(taken, cap int) string {
 
 func (s *Store) AddToWatchlist(courseCode, sectionName string, seatCapacity, seatTaken int) (*WatchedCourse, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	courseCode = strings.ToUpper(strings.TrimSpace(courseCode))
 	sectionName = strings.TrimSpace(sectionName)
 	id := courseCode + "_" + sectionName
@@ -217,14 +321,21 @@ func (s *Store) AddToWatchlist(courseCode, sectionName string, seatCapacity, sea
 		s.rebuildWatchIndexLocked()
 	}
 	if idx, ok := s.watchedIndex[id]; ok && idx < len(s.watchlist) {
+		var snap *Snapshot
 		if seatCapacity > 0 && (s.watchlist[idx].SeatCapacity != seatCapacity || s.watchlist[idx].SeatTaken != seatTaken) {
 			s.watchlist[idx].SeatCapacity = seatCapacity
 			s.watchlist[idx].SeatTaken = seatTaken
 			s.watchlist[idx].SeatsAvailable = avail
 			s.watchlist[idx].Status = st
-			s.save()
+			s.revision++
+			exported := s.saveSyncLocked()
+			snap = &exported
 		}
 		wc := s.watchlist[idx]
+		s.mu.Unlock()
+		if snap != nil {
+			s.persistSync(*snap)
+		}
 		return &wc, nil
 	}
 
@@ -232,7 +343,7 @@ func (s *Store) AddToWatchlist(courseCode, sectionName string, seatCapacity, sea
 		ID:             id,
 		CourseCode:     courseCode,
 		SectionName:    sectionName,
-		AddedAt:        time.Now(),
+		AddedAt:        time.Now().UTC(),
 		SeatCapacity:   seatCapacity,
 		SeatTaken:      seatTaken,
 		SeatsAvailable: avail,
@@ -240,14 +351,17 @@ func (s *Store) AddToWatchlist(courseCode, sectionName string, seatCapacity, sea
 	}
 	s.watchlist = append(s.watchlist, wc)
 	s.watchedIndex[id] = len(s.watchlist) - 1
-	s.save()
+	s.userMutated = true
+	s.revision++
+	snap := s.saveSyncLocked()
+	s.mu.Unlock()
+
+	s.persistSync(snap)
 	return &wc, nil
 }
 
 func (s *Store) UpdateWatchlistSeats(id string, cap, taken int) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	avail := cap - taken
 	if avail < 0 {
 		avail = 0
@@ -268,23 +382,28 @@ func (s *Store) UpdateWatchlistSeats(id string, cap, taken int) {
 		}
 	}
 	if !ok || idx >= len(s.watchlist) {
+		s.mu.Unlock()
 		return
 	}
 
 	cur := &s.watchlist[idx]
 	if cur.SeatCapacity == cap && cur.SeatTaken == taken && cur.SeatsAvailable == avail && cur.Status == st {
-		return // Unchanged: avoid unnecessary JSON serialization and disk write
+		s.mu.Unlock()
+		return
 	}
 	cur.SeatCapacity = cap
 	cur.SeatTaken = taken
 	cur.SeatsAvailable = avail
 	cur.Status = st
-	s.save()
+	s.revision++
+	snap := s.saveSyncLocked()
+	s.mu.Unlock()
+
+	s.persistSync(snap)
 }
 
 func (s *Store) RemoveFromWatchlist(id string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	filtered := make([]WatchedCourse, 0, len(s.watchlist))
 	removed := false
 	for _, w := range s.watchlist {
@@ -295,11 +414,17 @@ func (s *Store) RemoveFromWatchlist(id string) {
 		}
 	}
 	if !removed {
+		s.mu.Unlock()
 		return
 	}
 	s.watchlist = filtered
 	s.rebuildWatchIndexLocked()
-	s.save()
+	s.userMutated = true
+	s.revision++
+	snap := s.saveSyncLocked()
+	s.mu.Unlock()
+
+	s.persistSync(snap)
 }
 
 func (s *Store) GetWatchlist() []WatchedCourse {
@@ -341,14 +466,17 @@ func (s *Store) IsWatched(courseCode, sectionName string) bool {
 
 func (s *Store) AddNotification(n Notification) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	// Keep max 100 notifications
 	if len(s.notifications) >= 100 {
 		s.notifications = s.notifications[1:]
 	}
 	s.notifications = append(s.notifications, n)
 	s.status.TotalAlerts++
-	s.save()
+	s.userMutated = true
+	s.revision++
+	snap := s.saveSyncLocked()
+	s.mu.Unlock()
+
+	s.persistSync(snap)
 }
 
 func (s *Store) GetNotifications() []Notification {
@@ -356,7 +484,6 @@ func (s *Store) GetNotifications() []Notification {
 	defer s.mu.RUnlock()
 	cp := make([]Notification, len(s.notifications))
 	copy(cp, s.notifications)
-	// Return newest first
 	for i, j := 0, len(cp)-1; i < j; i, j = i+1, j-1 {
 		cp[i], cp[j] = cp[j], cp[i]
 	}
@@ -365,7 +492,6 @@ func (s *Store) GetNotifications() []Notification {
 
 func (s *Store) RemoveNotification(id string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	filtered := make([]Notification, 0, len(s.notifications))
 	removed := false
 	for _, n := range s.notifications {
@@ -376,10 +502,16 @@ func (s *Store) RemoveNotification(id string) {
 		}
 	}
 	if !removed {
+		s.mu.Unlock()
 		return
 	}
 	s.notifications = filtered
-	s.save()
+	s.userMutated = true
+	s.revision++
+	snap := s.saveSyncLocked()
+	s.mu.Unlock()
+
+	s.persistSync(snap)
 }
 
 // Settings operations
@@ -392,7 +524,6 @@ func (s *Store) GetSettings() Settings {
 
 func (s *Store) UpdateSettings(updated Settings) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if updated.NotificationEmail != "" {
 		s.settings.NotificationEmail = updated.NotificationEmail
 	}
@@ -402,26 +533,99 @@ func (s *Store) UpdateSettings(updated Settings) {
 	if updated.SelectedSemesterID > 0 {
 		s.settings.SelectedSemesterID = updated.SelectedSemesterID
 	}
-	s.save()
+	s.userMutated = true
+	s.revision++
+	snap := s.saveSyncLocked()
+	s.mu.Unlock()
+
+	s.persistSync(snap)
+}
+
+// RestoreFromClient hydrates state ONLY when server has not yet had user mutations and watchlist/alerts are empty.
+// Returns true if restored, false if server already has newer state.
+func (s *Store) RestoreFromClient(watchlist []WatchedCourse, settings Settings) bool {
+	s.mu.Lock()
+	if s.userMutated || len(s.watchlist) > 0 || len(s.notifications) > 0 {
+		s.mu.Unlock()
+		return false
+	}
+
+	if len(watchlist) > 0 {
+		clean := make([]WatchedCourse, 0, len(watchlist))
+		seen := make(map[string]struct{}, len(watchlist))
+		for _, w := range watchlist {
+			code := strings.ToUpper(strings.TrimSpace(w.CourseCode))
+			sec := strings.TrimSpace(w.SectionName)
+			if code == "" || sec == "" {
+				continue
+			}
+			key := code + "_" + sec
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			if w.AddedAt.IsZero() {
+				w.AddedAt = time.Now().UTC()
+			}
+			w.ID = key
+			w.CourseCode = code
+			w.SectionName = sec
+			clean = append(clean, w)
+		}
+		s.watchlist = clean
+		s.rebuildWatchIndexLocked()
+	}
+
+	if settings.NotificationEmail != "" {
+		s.settings.NotificationEmail = settings.NotificationEmail
+	}
+	if settings.PollIntervalMinutes > 0 {
+		s.settings.PollIntervalMinutes = settings.PollIntervalMinutes
+	}
+	if settings.SelectedSemesterID > 0 {
+		s.settings.SelectedSemesterID = settings.SelectedSemesterID
+	}
+
+	if s.revision == 0 {
+		s.revision = 1
+	} else {
+		s.revision++
+	}
+	s.userMutated = true
+	snap := s.saveSyncLocked()
+	s.mu.Unlock()
+
+	s.persistSync(snap)
+	return true
 }
 
 // Portal credential operations
 
 func (s *Store) SetPortalCredentials(username, password string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.credentials = PortalCredentials{
 		Username: strings.TrimSpace(username),
 		Password: password,
 	}
-	s.save()
+	if s.revision == 0 {
+		s.revision = 1
+	} else {
+		s.revision++
+	}
+	snap := s.saveSyncLocked()
+	s.mu.Unlock()
+
+	s.persistSync(snap)
 }
 
 func (s *Store) ClearPortalCredentials() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.credentials = PortalCredentials{}
-	s.save()
+	s.revision++
+	snap := s.saveSyncLocked()
+	s.mu.Unlock()
+
+	s.persistSync(snap)
 }
 
 func (s *Store) GetPortalCredentials() (string, string) {
@@ -466,6 +670,15 @@ func (s *Store) SetLoginStatus(status string) {
 
 func (s *Store) SetMonitorRunning(running bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	changed := s.status.IsRunning != running
 	s.status.IsRunning = running
+	if !changed {
+		s.mu.Unlock()
+		return
+	}
+	s.revision++
+	snap := s.saveSyncLocked()
+	s.mu.Unlock()
+
+	s.persistSync(snap)
 }
