@@ -1,0 +1,6 @@
+.env
+data/
+vendor/
+server.exe
+ewu-portal
+server
