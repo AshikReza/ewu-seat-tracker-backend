@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -12,7 +14,7 @@ const dataFile = "data/store.json"
 
 // WatchedCourse is a course+section the user is monitoring.
 type WatchedCourse struct {
-	ID             string    `json:"id"`           // courseCode_sectionName
+	ID             string    `json:"id"` // courseCode_sectionName
 	CourseCode     string    `json:"courseCode"`
 	SectionName    string    `json:"sectionName"`
 	AddedAt        time.Time `json:"addedAt"`
@@ -38,12 +40,12 @@ type Notification struct {
 
 // MonitorStatus holds the current polling state.
 type MonitorStatus struct {
-	IsRunning    bool      `json:"isRunning"`
-	LastPollAt   time.Time `json:"lastPollAt"`
-	NextPollAt   time.Time `json:"nextPollAt"`
-	LoginStatus  string    `json:"loginStatus"`
-	TotalAlerts  int       `json:"totalAlerts"`
-	PollCount    int       `json:"pollCount"`
+	IsRunning   bool      `json:"isRunning"`
+	LastPollAt  time.Time `json:"lastPollAt"`
+	NextPollAt  time.Time `json:"nextPollAt"`
+	LoginStatus string    `json:"loginStatus"`
+	TotalAlerts int       `json:"totalAlerts"`
+	PollCount   int       `json:"pollCount"`
 }
 
 // storeData is the full persisted state.
@@ -60,32 +62,62 @@ type Settings struct {
 	SelectedSemesterID  int    `json:"selectedSemesterId"`
 }
 
-// Store is the thread-safe in-memory store with file persistence.
+// Store is the thread-safe in-memory store with optional file persistence.
 type Store struct {
 	mu            sync.RWMutex
 	watchlist     []WatchedCourse
+	watchedIndex  map[string]int // key: UPPER(courseCode)_sectionName -> slice index
 	notifications []Notification
 	settings      Settings
 	status        MonitorStatus
+	persistPath   string
 }
 
-var Global = &Store{}
+var Global = &Store{persistPath: dataFile}
+
+// NewMemoryStore creates an in-memory Store without disk persistence (for tests/benchmarks).
+func NewMemoryStore() *Store {
+	return &Store{
+		watchedIndex: make(map[string]int),
+	}
+}
 
 func Init(defaultEmail string, defaultPollInterval, defaultSemester int) {
+	Global.mu.Lock()
+	Global.persistPath = dataFile
 	Global.settings = Settings{
 		NotificationEmail:   defaultEmail,
 		PollIntervalMinutes: defaultPollInterval,
 		SelectedSemesterID:  defaultSemester,
 	}
+	Global.mu.Unlock()
 
-	if err := os.MkdirAll("data", 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dataFile), 0755); err != nil {
 		log.Printf("[store] Failed to create data dir: %v", err)
 	}
 	Global.load()
 }
 
+func watchKey(courseCode, sectionName string) string {
+	return strings.ToUpper(strings.TrimSpace(courseCode)) + "_" + strings.TrimSpace(sectionName)
+}
+
+func (s *Store) rebuildWatchIndexLocked() {
+	if s.watchedIndex == nil {
+		s.watchedIndex = make(map[string]int, len(s.watchlist))
+	} else {
+		clear(s.watchedIndex)
+	}
+	for i, w := range s.watchlist {
+		s.watchedIndex[watchKey(w.CourseCode, w.SectionName)] = i
+	}
+}
+
 func (s *Store) load() {
-	data, err := os.ReadFile(dataFile)
+	if s.persistPath == "" {
+		return
+	}
+	data, err := os.ReadFile(s.persistPath)
 	if err != nil {
 		return // Fresh start
 	}
@@ -101,10 +133,14 @@ func (s *Store) load() {
 	if sd.Settings.NotificationEmail != "" {
 		s.settings = sd.Settings
 	}
+	s.rebuildWatchIndexLocked()
 	log.Printf("[store] Loaded %d watched courses, %d notifications", len(s.watchlist), len(s.notifications))
 }
 
 func (s *Store) save() {
+	if s.persistPath == "" {
+		return
+	}
 	sd := storeData{
 		Watchlist:     s.watchlist,
 		Notifications: s.notifications,
@@ -115,8 +151,17 @@ func (s *Store) save() {
 		log.Printf("[store] Failed to serialize: %v", err)
 		return
 	}
-	if err := os.WriteFile(dataFile, data, 0644); err != nil {
-		log.Printf("[store] Failed to write store: %v", err)
+	tmpPath := s.persistPath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		log.Printf("[store] Failed to write temp store: %v", err)
+		return
+	}
+	if err := os.Rename(tmpPath, s.persistPath); err != nil {
+		// Fallback on platforms where atomic rename over existing fails
+		if writeErr := os.WriteFile(s.persistPath, data, 0644); writeErr != nil {
+			log.Printf("[store] Failed to write store: %v", writeErr)
+		}
+		_ = os.Remove(tmpPath)
 	}
 }
 
@@ -141,6 +186,8 @@ func (s *Store) AddToWatchlist(courseCode, sectionName string, seatCapacity, sea
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	courseCode = strings.ToUpper(strings.TrimSpace(courseCode))
+	sectionName = strings.TrimSpace(sectionName)
 	id := courseCode + "_" + sectionName
 	avail := seatCapacity - seatTaken
 	if avail < 0 {
@@ -151,18 +198,21 @@ func (s *Store) AddToWatchlist(courseCode, sectionName string, seatCapacity, sea
 		st = ComputeSeatStatus(seatTaken, seatCapacity)
 	}
 
-	for i, w := range s.watchlist {
-		if w.ID == id {
-			if seatCapacity > 0 {
-				s.watchlist[i].SeatCapacity = seatCapacity
-				s.watchlist[i].SeatTaken = seatTaken
-				s.watchlist[i].SeatsAvailable = avail
-				s.watchlist[i].Status = st
-				s.save()
-			}
-			return &s.watchlist[i], nil // Already watching
-		}
+	if s.watchedIndex == nil {
+		s.rebuildWatchIndexLocked()
 	}
+	if idx, ok := s.watchedIndex[id]; ok && idx < len(s.watchlist) {
+		if seatCapacity > 0 && (s.watchlist[idx].SeatCapacity != seatCapacity || s.watchlist[idx].SeatTaken != seatTaken) {
+			s.watchlist[idx].SeatCapacity = seatCapacity
+			s.watchlist[idx].SeatTaken = seatTaken
+			s.watchlist[idx].SeatsAvailable = avail
+			s.watchlist[idx].Status = st
+			s.save()
+		}
+		wc := s.watchlist[idx]
+		return &wc, nil
+	}
+
 	wc := WatchedCourse{
 		ID:             id,
 		CourseCode:     courseCode,
@@ -174,6 +224,7 @@ func (s *Store) AddToWatchlist(courseCode, sectionName string, seatCapacity, sea
 		Status:         st,
 	}
 	s.watchlist = append(s.watchlist, wc)
+	s.watchedIndex[id] = len(s.watchlist) - 1
 	s.save()
 	return &wc, nil
 }
@@ -188,28 +239,51 @@ func (s *Store) UpdateWatchlistSeats(id string, cap, taken int) {
 	}
 	st := ComputeSeatStatus(taken, cap)
 
-	for i := range s.watchlist {
-		if s.watchlist[i].ID == id {
-			s.watchlist[i].SeatCapacity = cap
-			s.watchlist[i].SeatTaken = taken
-			s.watchlist[i].SeatsAvailable = avail
-			s.watchlist[i].Status = st
-			s.save()
-			return
+	if s.watchedIndex == nil {
+		s.rebuildWatchIndexLocked()
+	}
+	idx, ok := s.watchedIndex[strings.ToUpper(id)]
+	if !ok {
+		for i := range s.watchlist {
+			if s.watchlist[i].ID == id {
+				idx = i
+				ok = true
+				break
+			}
 		}
 	}
+	if !ok || idx >= len(s.watchlist) {
+		return
+	}
+
+	cur := &s.watchlist[idx]
+	if cur.SeatCapacity == cap && cur.SeatTaken == taken && cur.SeatsAvailable == avail && cur.Status == st {
+		return // Unchanged: avoid unnecessary JSON serialization and disk write
+	}
+	cur.SeatCapacity = cap
+	cur.SeatTaken = taken
+	cur.SeatsAvailable = avail
+	cur.Status = st
+	s.save()
 }
 
 func (s *Store) RemoveFromWatchlist(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	filtered := s.watchlist[:0]
+	filtered := make([]WatchedCourse, 0, len(s.watchlist))
+	removed := false
 	for _, w := range s.watchlist {
 		if w.ID != id {
 			filtered = append(filtered, w)
+		} else {
+			removed = true
 		}
 	}
+	if !removed {
+		return
+	}
 	s.watchlist = filtered
+	s.rebuildWatchIndexLocked()
 	s.save()
 }
 
@@ -221,12 +295,27 @@ func (s *Store) GetWatchlist() []WatchedCourse {
 	return cp
 }
 
+// WatchedSet returns an O(1) lookup set of watched courseCode_sectionName keys using one lock acquisition.
+func (s *Store) WatchedSet() map[string]struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	set := make(map[string]struct{}, len(s.watchlist))
+	for _, w := range s.watchlist {
+		set[watchKey(w.CourseCode, w.SectionName)] = struct{}{}
+	}
+	return set
+}
+
 func (s *Store) IsWatched(courseCode, sectionName string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	id := courseCode + "_" + sectionName
+	if s.watchedIndex != nil {
+		_, ok := s.watchedIndex[watchKey(courseCode, sectionName)]
+		return ok
+	}
+	id := watchKey(courseCode, sectionName)
 	for _, w := range s.watchlist {
-		if w.ID == id {
+		if watchKey(w.CourseCode, w.SectionName) == id {
 			return true
 		}
 	}
@@ -263,10 +352,16 @@ func (s *Store) RemoveNotification(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	filtered := make([]Notification, 0, len(s.notifications))
+	removed := false
 	for _, n := range s.notifications {
 		if n.ID != id {
 			filtered = append(filtered, n)
+		} else {
+			removed = true
 		}
+	}
+	if !removed {
+		return
 	}
 	s.notifications = filtered
 	s.save()

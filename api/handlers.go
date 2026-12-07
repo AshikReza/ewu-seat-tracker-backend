@@ -71,11 +71,7 @@ func (h *Handlers) GetCourses(c *gin.Context) {
 		}
 	}
 
-	enriched := make([]map[string]any, len(courses))
-	for i := range courses {
-		enriched[i] = enrichCourse(&courses[i], store.Global)
-	}
-	c.JSON(http.StatusOK, enriched)
+	c.JSON(http.StatusOK, enrichCourses(courses, store.Global))
 }
 
 // SearchCourse finds a specific course+section across ALL departments.
@@ -148,11 +144,7 @@ func (h *Handlers) GetWatchlistCourses(c *gin.Context) {
 	}
 
 	watchedCourses := filterWatchlistCourses(courses, watchlist)
-	enriched := make([]map[string]any, len(watchedCourses))
-	for i := range watchedCourses {
-		enriched[i] = enrichCourse(&watchedCourses[i], store.Global)
-	}
-	c.JSON(http.StatusOK, enriched)
+	c.JSON(http.StatusOK, enrichCourses(watchedCourses, store.Global))
 }
 
 func filterWatchlistCourses(courses []scraper.Course, watchlist []store.WatchedCourse) []scraper.Course {
@@ -255,13 +247,12 @@ func (h *Handlers) StopMonitor(c *gin.Context) {
 
 // ForcePoll triggers an immediate poll.
 func (h *Handlers) ForcePoll(c *gin.Context) {
-	if !monitor.Global.IsRunning() {
+	if monitor.Global == nil || !monitor.Global.IsRunning() {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "monitor is not running"})
 		return
 	}
-	// Restart to trigger immediate poll
-	monitor.Global.Stop()
-	monitor.Global.Start()
+	h.client.InvalidateCaches()
+	monitor.Global.TriggerPoll()
 	c.JSON(http.StatusOK, gin.H{"message": "manual poll triggered"})
 }
 
