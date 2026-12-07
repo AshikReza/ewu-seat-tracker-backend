@@ -95,9 +95,11 @@ func SetupRouter(client *scraper.Client) *gin.Engine {
 		api.GET("/notifications", h.GetNotifications)
 		api.DELETE("/notifications/:id", h.RemoveNotification)
 
-		// Settings
+		// Settings & Portal Credentials
 		api.GET("/settings", h.GetSettings)
 		api.PUT("/settings", h.UpdateSettings)
+		api.PUT("/credentials", h.UpdateCredentials)
+		api.DELETE("/credentials", h.ClearCredentials)
 
 		// Health
 		api.GET("/health", func(c *gin.Context) {

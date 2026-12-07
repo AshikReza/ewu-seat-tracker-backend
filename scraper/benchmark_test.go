@@ -90,6 +90,7 @@ func TestClientCachesAndCoalescesRequests(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClientWithBaseURL(srv.URL)
+	client.SetCredentialsProvider(func() (string, string) { return "test-user", "test-pass" })
 
 	// Run 10 concurrent GetDepartments calls -> should coalesce into 1 login + 1 dept fetch
 	var wg sync.WaitGroup
@@ -163,6 +164,7 @@ func BenchmarkCachedGetAllCourses(b *testing.B) {
 	defer srv.Close()
 
 	client := NewClientWithBaseURL(srv.URL)
+	client.SetCredentialsProvider(func() (string, string) { return "test-user", "test-pass" })
 	depts, err := client.GetDepartments()
 	if err != nil {
 		b.Fatal(err)

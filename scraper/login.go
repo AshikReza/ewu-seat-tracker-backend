@@ -1,6 +1,7 @@
 package scraper
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +13,9 @@ import (
 
 	"ewu-portal/backend/config"
 )
+
+// ErrMissingCredentials indicates that neither UI/store nor env portal credentials are configured.
+var ErrMissingCredentials = errors.New("EWU portal credentials not configured")
 
 var (
 	reCaptchaFirst  = regexp.MustCompile(`name="FirstNo"\s+value="(\d+)"`)
@@ -28,7 +32,30 @@ func (c *Client) Login() error {
 	return c.loginLocked()
 }
 
+func (c *Client) resolveCredentialsLocked() (string, string) {
+	if c.credProvider != nil {
+		u, p := c.credProvider()
+		if strings.TrimSpace(u) != "" && p != "" {
+			return strings.TrimSpace(u), p
+		}
+	}
+	if config.App != nil {
+		u := strings.TrimSpace(config.App.EWUUsername)
+		p := config.App.EWUPassword
+		if u != "" && p != "" {
+			return u, p
+		}
+	}
+	return "", ""
+}
+
 func (c *Client) loginLocked() error {
+	username, password := c.resolveCredentialsLocked()
+	if username == "" || password == "" {
+		c.loggedIn = false
+		return ErrMissingCredentials
+	}
+
 	log.Println("[scraper] Logging into EWU portal...")
 
 	// Step 1: GET login page
@@ -52,11 +79,6 @@ func (c *Client) loginLocked() error {
 	log.Printf("[scraper] Captcha: %d + %d = %d", firstNo, secondNo, answer)
 
 	// Step 3: POST login form
-	var username, password string
-	if config.App != nil {
-		username = config.App.EWUUsername
-		password = config.App.EWUPassword
-	}
 	formData := url.Values{
 		"Username": {username},
 		"Password": {password},

@@ -54,6 +54,7 @@ func TestPollFetchesSemesterOnceForMultipleWatchedCourses(t *testing.T) {
 	}
 
 	client := scraper.NewClientWithBaseURL(srv.URL)
+	client.SetCredentialsProvider(func() (string, string) { return "test-user", "test-pass" })
 	mon := New(client)
 	mon.poll()
 

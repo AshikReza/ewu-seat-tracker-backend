@@ -24,6 +24,7 @@ func main() {
 	)
 
 	client := scraper.NewClient()
+	client.SetCredentialsProvider(store.Global.GetPortalCredentials)
 
 	monitor.Init(client)
 	monitor.Global.Start()

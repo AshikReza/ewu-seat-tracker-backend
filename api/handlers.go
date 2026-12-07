@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"ewu-portal/backend/config"
 	"ewu-portal/backend/monitor"
 	"ewu-portal/backend/scraper"
 	"ewu-portal/backend/store"
@@ -269,9 +270,30 @@ func (h *Handlers) RemoveNotification(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "removed"})
 }
 
-// GetSettings returns current settings.
+type settingsResponse struct {
+	store.Settings
+	EWUUsername          string `json:"ewuUsername"`
+	HasPortalCredentials bool   `json:"hasPortalCredentials"`
+}
+
+func buildSettingsResponse() settingsResponse {
+	s := store.Global.GetSettings()
+	username, _ := store.Global.GetPortalCredentials()
+	hasCreds := store.Global.HasPortalCredentials()
+	if !hasCreds && config.App != nil && strings.TrimSpace(config.App.EWUUsername) != "" && config.App.EWUPassword != "" {
+		username = strings.TrimSpace(config.App.EWUUsername)
+		hasCreds = true
+	}
+	return settingsResponse{
+		Settings:             s,
+		EWUUsername:          username,
+		HasPortalCredentials: hasCreds,
+	}
+}
+
+// GetSettings returns current settings without exposing the portal password.
 func (h *Handlers) GetSettings(c *gin.Context) {
-	c.JSON(http.StatusOK, store.Global.GetSettings())
+	c.JSON(http.StatusOK, buildSettingsResponse())
 }
 
 // UpdateSettings updates user settings.
@@ -282,5 +304,63 @@ func (h *Handlers) UpdateSettings(c *gin.Context) {
 		return
 	}
 	store.Global.UpdateSettings(req)
-	c.JSON(http.StatusOK, store.Global.GetSettings())
+	c.JSON(http.StatusOK, buildSettingsResponse())
+}
+
+// UpdateCredentials saves EWU portal credentials sent by the frontend and tests login.
+func (h *Handlers) UpdateCredentials(c *gin.Context) {
+	var req struct {
+		EWUUsername string `json:"ewuUsername" binding:"required"`
+		EWUPassword string `json:"ewuPassword" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Student Portal ID and password are required"})
+		return
+	}
+
+	username := strings.TrimSpace(req.EWUUsername)
+	if username == "" || req.EWUPassword == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Student Portal ID and password are required"})
+		return
+	}
+
+	store.Global.SetPortalCredentials(username, req.EWUPassword)
+	h.client.InvalidateSession()
+	h.client.InvalidateCaches()
+
+	if err := h.client.Login(); err != nil {
+		store.Global.SetLoginStatus("Login Error: " + err.Error())
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":                err.Error(),
+			"ewuUsername":          username,
+			"hasPortalCredentials": true,
+		})
+		return
+	}
+
+	store.Global.SetLoginStatus("Connected ✓")
+	if monitor.Global != nil && monitor.Global.IsRunning() {
+		monitor.Global.TriggerPoll()
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":              "Portal credentials saved and verified",
+		"ewuUsername":          username,
+		"hasPortalCredentials": true,
+		"loginStatus":          "Connected ✓",
+	})
+}
+
+// ClearCredentials removes saved portal credentials from the backend store.
+func (h *Handlers) ClearCredentials(c *gin.Context) {
+	store.Global.ClearPortalCredentials()
+	h.client.InvalidateSession()
+	h.client.InvalidateCaches()
+	store.Global.SetLoginStatus("Credentials required")
+	c.JSON(http.StatusOK, gin.H{
+		"message":              "Portal credentials cleared",
+		"ewuUsername":          "",
+		"hasPortalCredentials": false,
+		"loginStatus":          "Credentials required",
+	})
 }

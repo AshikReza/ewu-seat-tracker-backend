@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -127,6 +128,10 @@ func (m *Monitor) poll() {
 	settings := store.Global.GetSettings()
 
 	if err := m.client.EnsureLoggedIn(); err != nil {
+		if errors.Is(err, scraper.ErrMissingCredentials) {
+			store.Global.SetLoginStatus("Credentials required")
+			return
+		}
 		log.Printf("[monitor] Login check failed: %v", err)
 		store.Global.SetLoginStatus("Login Error: " + err.Error())
 		return

@@ -50,9 +50,16 @@ type MonitorStatus struct {
 
 // storeData is the full persisted state.
 type storeData struct {
-	Watchlist     []WatchedCourse `json:"watchlist"`
-	Notifications []Notification  `json:"notifications"`
-	Settings      Settings        `json:"settings"`
+	Watchlist     []WatchedCourse   `json:"watchlist"`
+	Notifications []Notification    `json:"notifications"`
+	Settings      Settings          `json:"settings"`
+	Credentials   PortalCredentials `json:"credentials"`
+}
+
+// PortalCredentials holds user-provided EWU portal login credentials.
+type PortalCredentials struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
 }
 
 // Settings holds user-configurable options.
@@ -69,6 +76,7 @@ type Store struct {
 	watchedIndex  map[string]int // key: UPPER(courseCode)_sectionName -> slice index
 	notifications []Notification
 	settings      Settings
+	credentials   PortalCredentials
 	status        MonitorStatus
 	persistPath   string
 }
@@ -133,6 +141,12 @@ func (s *Store) load() {
 	if sd.Settings.NotificationEmail != "" {
 		s.settings = sd.Settings
 	}
+	if strings.TrimSpace(sd.Credentials.Username) != "" && sd.Credentials.Password != "" {
+		s.credentials = PortalCredentials{
+			Username: strings.TrimSpace(sd.Credentials.Username),
+			Password: sd.Credentials.Password,
+		}
+	}
 	s.rebuildWatchIndexLocked()
 	log.Printf("[store] Loaded %d watched courses, %d notifications", len(s.watchlist), len(s.notifications))
 }
@@ -145,6 +159,7 @@ func (s *Store) save() {
 		Watchlist:     s.watchlist,
 		Notifications: s.notifications,
 		Settings:      s.settings,
+		Credentials:   s.credentials,
 	}
 	data, err := json.MarshalIndent(sd, "", "  ")
 	if err != nil {
@@ -388,6 +403,37 @@ func (s *Store) UpdateSettings(updated Settings) {
 		s.settings.SelectedSemesterID = updated.SelectedSemesterID
 	}
 	s.save()
+}
+
+// Portal credential operations
+
+func (s *Store) SetPortalCredentials(username, password string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.credentials = PortalCredentials{
+		Username: strings.TrimSpace(username),
+		Password: password,
+	}
+	s.save()
+}
+
+func (s *Store) ClearPortalCredentials() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.credentials = PortalCredentials{}
+	s.save()
+}
+
+func (s *Store) GetPortalCredentials() (string, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.credentials.Username, s.credentials.Password
+}
+
+func (s *Store) HasPortalCredentials() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return strings.TrimSpace(s.credentials.Username) != "" && s.credentials.Password != ""
 }
 
 // Status operations

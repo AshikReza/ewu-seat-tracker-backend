@@ -27,8 +27,9 @@ type flightCall[T any] struct {
 // Client holds a persistent HTTP session, tuned connection pool, and short-lived caches for the EWU portal.
 type Client struct {
 	http       *http.Client
-	baseURL    string
-	loginMu    sync.Mutex
+	baseURL      string
+	credProvider func() (string, string)
+	loginMu      sync.Mutex
 	loggedIn   bool
 	sessionGen uint64
 
@@ -88,6 +89,13 @@ func NewClientWithBaseURL(baseURL string) *Client {
 		offeredFlight: make(map[string]*flightCall[[]Course]),
 		allSemFlight:  make(map[int]*flightCall[[]Course]),
 	}
+}
+
+// SetCredentialsProvider configures a dynamic credential lookup callback (e.g. from store).
+func (c *Client) SetCredentialsProvider(fn func() (username, password string)) {
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	c.credProvider = fn
 }
 
 // InvalidateCaches clears cached portal responses (used when forcing a fresh portal read).

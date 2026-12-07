@@ -1,11 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"ewu-portal/backend/scraper"
@@ -54,6 +56,7 @@ func TestHealthAndCachedCoursesEndpoints(t *testing.T) {
 	defer srv.Close()
 
 	client := scraper.NewClientWithBaseURL(srv.URL)
+	client.SetCredentialsProvider(func() (string, string) { return "test-user", "test-pass" })
 	router := SetupRouter(client)
 
 	wHealth := httptest.NewRecorder()
@@ -74,6 +77,82 @@ func TestHealthAndCachedCoursesEndpoints(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].CourseCode != "CSE110" || got[0].SectionName != "9" || got[0].SeatsAvailable != 5 {
 		t.Fatalf("unexpected course response: %+v", got)
+	}
+}
+
+func TestPortalCredentialsLifecycleNeverExposesPassword(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	prevWriter := gin.DefaultWriter
+	gin.DefaultWriter = io.Discard
+	defer func() { gin.DefaultWriter = prevWriter }()
+
+	prevGlobal := store.Global
+	store.Global = store.NewMemoryStore()
+	defer func() { store.Global = prevGlobal }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<input name="FirstNo" value="2" /><input name="SecondNo" value="5" />`))
+				return
+			}
+			_ = r.ParseForm()
+			if r.FormValue("Username") == "2025-3-60-062" && r.FormValue("Password") == "secret-pass" {
+				http.Redirect(w, r, "/Home/Dashboard", http.StatusFound)
+				return
+			}
+			http.Redirect(w, r, "/Account/Login", http.StatusFound)
+		case "/Home/Dashboard", "/Account/Login":
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	client := scraper.NewClientWithBaseURL(srv.URL)
+	client.SetCredentialsProvider(store.Global.GetPortalCredentials)
+	router := SetupRouter(client)
+
+	// 1. Initially missing credentials
+	wInit := httptest.NewRecorder()
+	router.ServeHTTP(wInit, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	if wInit.Code != http.StatusOK || strings.Contains(wInit.Body.String(), "secret-pass") {
+		t.Fatalf("unexpected initial settings: code=%d body=%s", wInit.Code, wInit.Body.String())
+	}
+
+	// 2. Save valid credentials via PUT /api/credentials
+	body := bytes.NewBufferString(`{"ewuUsername":"2025-3-60-062","ewuPassword":"secret-pass"}`)
+	req := httptest.NewRequest(http.MethodPut, "/api/credentials", body)
+	req.Header.Set("Content-Type", "application/json")
+	wPut := httptest.NewRecorder()
+	router.ServeHTTP(wPut, req)
+	if wPut.Code != http.StatusOK {
+		t.Fatalf("PUT /api/credentials status=%d, want 200, body=%s", wPut.Code, wPut.Body.String())
+	}
+
+	// 3. GET /api/settings reports hasPortalCredentials=true and ewuUsername, NEVER password
+	wAfter := httptest.NewRecorder()
+	router.ServeHTTP(wAfter, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	if strings.Contains(wAfter.Body.String(), "secret-pass") {
+		t.Fatalf("GET /api/settings leaked password!")
+	}
+	var sr settingsResponse
+	if err := json.Unmarshal(wAfter.Body.Bytes(), &sr); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if !sr.HasPortalCredentials || sr.EWUUsername != "2025-3-60-062" {
+		t.Fatalf("unexpected settings after save: %+v", sr)
+	}
+
+	// 4. DELETE /api/credentials clears credentials
+	wDel := httptest.NewRecorder()
+	router.ServeHTTP(wDel, httptest.NewRequest(http.MethodDelete, "/api/credentials", nil))
+	if wDel.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/credentials status=%d, want 200", wDel.Code)
+	}
+	if store.Global.HasPortalCredentials() {
+		t.Fatalf("expected credentials to be cleared")
 	}
 }
 
@@ -136,6 +215,7 @@ func BenchmarkCachedAPICoursesRoute(b *testing.B) {
 	defer srv.Close()
 
 	client := scraper.NewClientWithBaseURL(srv.URL)
+	client.SetCredentialsProvider(func() (string, string) { return "test-user", "test-pass" })
 	router := SetupRouter(client)
 
 	// Warm the cache once
