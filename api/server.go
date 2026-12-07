@@ -45,7 +45,7 @@ func SetupRouter(client *scraper.Client) *gin.Engine {
 func SetupRouterWithManager(mgr *accounts.Manager) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{
-		SkipPaths: []string{"/api/health", "/api/sync"},
+		SkipPaths: []string{"/api/health", "/api/sync", "/api/site-status"},
 	}))
 	r.Use(gin.Recovery())
 
@@ -59,6 +59,8 @@ func SetupRouterWithManager(mgr *accounts.Manager) *gin.Engine {
 			"Content-Type",
 			"Accept",
 			"Authorization",
+			"X-Admin-Token",
+			"X-Visitor-Id",
 			"ngrok-skip-browser-warning",
 			"X-Requested-With",
 			"User-Agent",
@@ -88,6 +90,7 @@ func SetupRouterWithManager(mgr *accounts.Manager) *gin.Engine {
 
 	api := r.Group("/api")
 	api.Use(h.resolveAccountMiddleware())
+	api.Use(h.siteAccessMiddleware())
 	{
 		// Portal data
 		api.GET("/departments", h.GetDepartments)
@@ -119,6 +122,31 @@ func SetupRouterWithManager(mgr *accounts.Manager) *gin.Engine {
 		api.GET("/sync", h.GetSyncState)
 		api.POST("/sync/restore", h.RestoreSyncState)
 
+		// Public site access status & visitor telemetry
+		api.GET("/site-status", h.GetSiteStatus)
+		api.POST("/visit", h.RecordVisit)
+
+		// Admin auth & control panel
+		adminGroup := api.Group("/admin")
+		{
+			adminGroup.GET("/status", h.GetAdminAuthStatus)
+			adminGroup.POST("/setup", h.SetupAdmin)
+			adminGroup.POST("/login", h.AdminLogin)
+
+			protected := adminGroup.Group("")
+			protected.Use(h.requireAdminMiddleware())
+			{
+				protected.GET("/overview", h.GetAdminOverview)
+				protected.PUT("/policy", h.UpdateAdminPolicy)
+				protected.POST("/lock-quick", h.AdminQuickLock)
+				protected.POST("/users/:id/monitor", h.AdminToggleUserMonitor)
+				protected.POST("/users/:id/block", h.AdminToggleBlockUser)
+				protected.POST("/cache/flush", h.AdminFlushCaches)
+				protected.POST("/analytics/reset", h.AdminResetAnalytics)
+				protected.PUT("/password", h.AdminChangePassword)
+			}
+		}
+
 		// Health
 		api.GET("/health", func(c *gin.Context) {
 			ctx := mgr.DefaultAccount()
@@ -148,7 +176,10 @@ func (h *Handlers) resolveAccountMiddleware() gin.HandlerFunc {
 		// Public endpoints that authenticate or don't require an existing session token
 		if path == "/api/credentials" && c.Request.Method == http.MethodPut ||
 			path == "/api/sync/restore" ||
-			path == "/api/health" {
+			path == "/api/health" ||
+			path == "/api/site-status" ||
+			path == "/api/visit" ||
+			strings.HasPrefix(path, "/api/admin/") {
 			c.Next()
 			return
 		}

@@ -338,6 +338,13 @@ func (h *Handlers) UpdateCredentials(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Student Portal ID and password are required"})
 		return
 	}
+	if !h.isAdmin(c) && h.manager != nil && h.manager.Admin() != nil && h.manager.Admin().IsUserBlocked(username) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Your Student ID has been temporarily paused by the administrator.",
+			"code":  "USER_BLOCKED",
+		})
+		return
+	}
 
 	ctx, token, err := h.manager.Authenticate(username, req.EWUPassword)
 	if err != nil {
@@ -418,6 +425,14 @@ func (h *Handlers) RestoreSyncState(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "ewuUsername and ewuPassword are required"})
+		return
+	}
+
+	if !h.isAdmin(c) && h.manager != nil && h.manager.Admin() != nil && h.manager.Admin().IsUserBlocked(req.EWUUsername) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": "Your Student ID has been temporarily paused by the administrator.",
+			"code":  "USER_BLOCKED",
+		})
 		return
 	}
 

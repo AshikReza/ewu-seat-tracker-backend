@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"ewu-portal/backend/config"
 	"ewu-portal/backend/monitor"
@@ -42,6 +43,8 @@ type Manager struct {
 	cloud         PersistenceBackend
 	tokenSecret   []byte
 	portalBaseURL string
+	admin         *AdminService
+	startedAt     time.Time
 }
 
 // NewManager creates an AccountManager backed by the given PersistenceBackend.
@@ -55,6 +58,8 @@ func NewManager(cloud PersistenceBackend, portalBaseURL string) *Manager {
 		cloud:         cloud,
 		tokenSecret:   secret,
 		portalBaseURL: portalBaseURL,
+		admin:         newAdminService(cloud, secret),
+		startedAt:     time.Now(),
 	}
 }
 
@@ -81,6 +86,8 @@ func NewSingleAccountManager(client *scraper.Client, st *store.Store, mon *monit
 		accounts:    map[string]*AccountContext{defID: ctx},
 		cloud:       cloud,
 		tokenSecret: secret,
+		admin:       newAdminService(cloud, secret),
+		startedAt:   time.Now(),
 	}
 }
 
@@ -114,6 +121,78 @@ func (m *Manager) StorageMode() string {
 
 func (m *Manager) IsPersistentCloud() bool {
 	return m.cloud.IsPersistentCloud()
+}
+
+// Admin returns the AdminService managing site access, admin auth, and analytics.
+func (m *Manager) Admin() *AdminService {
+	return m.admin
+}
+
+// AdminOverview returns live + persisted telemetry, access controls, accounts, and visitor sessions.
+func (m *Manager) AdminOverview() AdminOverview {
+	m.mu.RLock()
+	active := make(map[string]*AccountContext, len(m.accounts))
+	for k, v := range m.accounts {
+		active[k] = v
+	}
+	m.mu.RUnlock()
+	return m.admin.Overview(active, m.StorageMode(), m.IsPersistentCloud(), m.startedAt)
+}
+
+// FlushAllPortalCaches clears cached course/department responses across all active accounts.
+func (m *Manager) FlushAllPortalCaches() int {
+	m.mu.RLock()
+	clients := make([]*scraper.Client, 0, len(m.accounts))
+	for _, ctx := range m.accounts {
+		if ctx != nil && ctx.Client != nil {
+			clients = append(clients, ctx.Client)
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, c := range clients {
+		c.InvalidateCaches()
+	}
+	return len(clients)
+}
+
+// SetAccountMonitor starts or pauses the background monitor for a loaded or persisted student account.
+func (m *Manager) SetAccountMonitor(accountID string, running bool) (bool, error) {
+	id := NormalizeAccountID(accountID)
+	if id == "" || strings.EqualFold(id, "default") {
+		return false, errors.New("invalid accountId")
+	}
+	ctx := m.GetOrLoad(id)
+	if ctx.Monitor == nil {
+		return false, errors.New("monitor unavailable")
+	}
+	if running {
+		if !ctx.Store.HasPortalCredentials() {
+			return false, errors.New("student account has no saved portal credentials")
+		}
+		ctx.Monitor.Start()
+	} else {
+		ctx.Monitor.Stop()
+	}
+	return ctx.Monitor.IsRunning(), nil
+}
+
+// PauseNonAdminMonitors stops running monitors for all active accounts except exemptAccountID.
+func (m *Manager) PauseNonAdminMonitors(exemptAccountID string) int {
+	exempt := NormalizeAccountID(exemptAccountID)
+	m.mu.RLock()
+	targets := make([]*AccountContext, 0, len(m.accounts))
+	for id, ctx := range m.accounts {
+		if id != exempt && ctx != nil && ctx.Monitor != nil && ctx.Monitor.IsRunning() {
+			targets = append(targets, ctx)
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, ctx := range targets {
+		ctx.Monitor.Stop()
+	}
+	return len(targets)
 }
 
 // Close releases underlying persistence resources (such as a local SQLite connection).
@@ -157,6 +236,9 @@ func (m *Manager) GetOrLoad(accountID string) *AccountContext {
 
 	var st *store.Store
 	onSave := func(snap store.Snapshot) {
+		if m.admin != nil {
+			m.admin.RecordAccountActivity(id, snap.Credentials.Username, snap)
+		}
 		if snap.Credentials.Password != "" {
 			if enc, err := encryptSecret(m.tokenSecret, snap.Credentials.Password); err != nil {
 				log.Printf("[accounts] Failed to encrypt password for %s: %v", id, err)
